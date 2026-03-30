@@ -70,6 +70,10 @@ Pre-built installer available. No build required.
 - **System Tray** - Minimize to tray for quick access
 - **Concurrent Access** - SQLite with WAL mode lets both the app and Claude work simultaneously
 
+## Hosted deployment
+
+A hosted deployment is available on [Fronteir AI](https://fronteir.ai/mcp/foxintheloop-uptier).
+
 ## Architecture
 
 ```
