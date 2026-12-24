@@ -38,16 +38,37 @@ export function normaliseTagNames(names: string[] | undefined): string[] {
   return [...seen.values()];
 }
 
+/**
+ * Existing tags keyed by lower-cased name, oldest first wins. Case is folded in JS,
+ * not with SQLite's lower(), which folds ASCII only ("Élan" vs "élan").
+ */
+function tagsByFoldedName(): Map<string, string> {
+  const rows = getDb().prepare('SELECT id, name FROM tags ORDER BY rowid').all() as { id: string; name: string }[];
+  const byName = new Map<string, string>();
+  for (const row of rows) {
+    const key = row.name.toLowerCase();
+    if (!byName.has(key)) byName.set(key, row.id);
+  }
+  return byName;
+}
+
+/** Ids of every tag whose name matches `name` case-insensitively (for filtering). */
+export function tagIdsNamed(name: string): string[] {
+  const key = name.replace(/\s+/g, ' ').trim().toLowerCase();
+  const rows = getDb().prepare('SELECT id, name FROM tags').all() as { id: string; name: string }[];
+  return rows.filter((row) => row.name.toLowerCase() === key).map((row) => row.id);
+}
+
 /** Ids for the given (already normalised) names, creating missing tags. Call inside a transaction. */
 function resolveTagIds(names: string[]): string[] {
-  const db = getDb();
-  const find = db.prepare('SELECT id FROM tags WHERE lower(name) = lower(?) ORDER BY rowid LIMIT 1');
-  const insert = db.prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)');
+  const byName = tagsByFoldedName();
+  const insert = getDb().prepare('INSERT INTO tags (id, name, color) VALUES (?, ?, ?)');
   return names.map((name) => {
-    const row = find.get(name) as { id: string } | undefined;
-    if (row) return row.id;
+    const existing = byName.get(name.toLowerCase());
+    if (existing) return existing;
     const id = generateId();
     insert.run(id, name, DEFAULT_TAG_COLOR);
+    byName.set(name.toLowerCase(), id);
     return id;
   });
 }
@@ -107,7 +128,7 @@ export const tagTools = {
       const names = normaliseTagNames(input.tags);
       const exists = db.prepare('SELECT 1 FROM tasks WHERE id = ?').get(input.task_id);
       if (!exists) return { success: false, error: 'Task not found' };
-      db.transaction(() => replaceTaskTags(input.task_id, names))();
+      db.transaction(() => replaceTaskTags(input.task_id, names)).immediate();
       notifyChange('task', 'update', input.task_id);
       const task = db.prepare('SELECT * FROM tasks WHERE id = ?').get(input.task_id) as Record<string, unknown>;
       return { success: true, task: { ...task, completed: Boolean(task.completed), tags: getTaskTags(input.task_id) } };

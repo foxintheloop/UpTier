@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { getDb, generateId, nowISO } from '../database.js';
 import { notifyChange } from '../changelog.js';
 import { getOrCreateDefaultList } from './lists.js';
-import { tagNamesSchema, normaliseTagNames, replaceTaskTags, getTaskTags } from './tags.js';
+import { tagNamesSchema, normaliseTagNames, replaceTaskTags, getTaskTags, tagIdsNamed } from './tags.js';
 import type {
   Task,
   TaskWithGoals,
@@ -64,7 +64,7 @@ export const getTasksSchema = z.object({
   priority_tier: z.number().min(1).max(3).optional().describe('Filter by priority tier'),
   due_before: z.string().optional().describe('Filter tasks due before this date (YYYY-MM-DD)'),
   energy_required: z.enum(['low', 'medium', 'high']).optional().describe('Filter by energy level'),
-  tag: z.string().optional().describe('Only tasks carrying this tag (name, case-insensitive)'),
+  tag: z.string().trim().min(1).optional().describe('Only tasks carrying this tag (name, case-insensitive)'),
 });
 
 export const deleteTaskSchema = z.object({
@@ -206,10 +206,15 @@ export function getTasks(options: GetTasksOptions & { tag?: string } = {}): Task
     params.push(options.energy_required);
   }
 
-  if (options.tag) {
-    conditions.push(`EXISTS (SELECT 1 FROM task_tags ftt JOIN tags ftg ON ftg.id = ftt.tag_id
-      WHERE ftt.task_id = t.id AND lower(ftg.name) = lower(?))`);
-    params.push(options.tag.replace(/\s+/g, ' ').trim());
+  if (options.tag !== undefined) {
+    const ids = tagIdsNamed(options.tag);
+    if (ids.length === 0) {
+      conditions.push('0');
+    } else {
+      conditions.push(`EXISTS (SELECT 1 FROM task_tags ftt WHERE ftt.task_id = t.id
+        AND ftt.tag_id IN (${ids.map(() => '?').join(', ')}))`);
+      params.push(...ids);
+    }
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -428,6 +433,7 @@ You do NOT need to provide a list_id - tasks will automatically go to the Inbox.
     handler: (input: z.infer<typeof createTaskSchema>) => {
       // Apply smart list transformations
       const taskInput = { ...input } as CreateTaskInput & { add_to_my_day?: boolean; mark_important?: boolean };
+      const tagNames = normaliseTagNames(input.tags); // validate before writing anything, even the Inbox
 
       // If no list_id provided, use the default Inbox list
       if (!taskInput.list_id) {
@@ -448,14 +454,13 @@ You do NOT need to provide a list_id - tasks will automatically go to the Inbox.
       // Remove the smart list flags before passing to createTask
       delete taskInput.add_to_my_day;
       delete taskInput.mark_important;
-      const tagNames = normaliseTagNames(input.tags); // validate before writing anything
       delete (taskInput as { tags?: string[] }).tags;
 
       const task = getDb().transaction(() => {
         const created = createTask(taskInput as CreateTaskInput);
         replaceTaskTags(created.id, tagNames);
         return created;
-      })();
+      }).immediate();
       notifyChange('task', 'create', task.id);
       return { success: true, task: { ...task, tags: getTaskTags(task.id) } };
     },
@@ -545,14 +550,14 @@ You do NOT need to provide a list_id - tasks will automatically go to the Inbox.
     inputSchema: bulkCreateTasksSchema,
     handler: (input: z.infer<typeof bulkCreateTasksSchema>) => {
       // If no list_id provided, use the default Inbox list
+      // Validate every task's tag names before writing anything, even the Inbox
+      const tagNames = input.tasks.map((task) => normaliseTagNames(task.tags));
+
       let listId = input.list_id;
       if (!listId) {
         const defaultList = getOrCreateDefaultList();
         listId = defaultList.id;
       }
-
-      // Validate every task's tag names before writing anything
-      const tagNames = input.tasks.map((task) => normaliseTagNames(task.tags));
 
       // Apply smart list transformations to each task
       const transformedTasks = input.tasks.map(task => {
@@ -575,7 +580,7 @@ You do NOT need to provide a list_id - tasks will automatically go to the Inbox.
         const created = bulkCreateTasks(listId!, transformedTasks);
         created.forEach((task, i) => replaceTaskTags(task.id, tagNames[i]));
         return created;
-      })();
+      }).immediate();
       notifyChange('task', 'bulk');
       const withTags = tasks.map((task) => ({ ...task, tags: getTaskTags(task.id) }));
       return { success: true, tasks: withTags, count: withTags.length };

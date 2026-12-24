@@ -100,3 +100,24 @@ test('tag names are validated', async () => {
     assert.equal((await call('get_tasks', { list_id: list.id })).count, 0, 'a refused call creates nothing');
   });
 });
+
+test('non-ASCII names match case-insensitively too', async () => {
+  await withServer(async (call) => {
+    const list = (await call('create_list', { name: 'L' })).list;
+    await call('create_task', { list_id: list.id, title: 'a', tags: ['Élan'] });
+    const b = await call('create_task', { list_id: list.id, title: 'b', tags: ['élan'] });
+    assert.deepEqual(names(b.task), ['Élan']);
+    assert.equal((await call('get_tags')).count, 1);
+    assert.equal((await call('get_tasks', { list_id: list.id, tag: 'ÉLAN' })).count, 2);
+  });
+});
+
+test('a refused tag list creates no Inbox and an empty tag filter is refused', async () => {
+  await withServer(async (call) => {
+    const before = (await call('get_lists')).lists.length;
+    assert.equal((await call('create_task', { title: 't', tags: [''] })).success, false);
+    assert.equal((await call('bulk_create_tasks', { tasks: [{ title: 't', tags: ['x'.repeat(51)] }] })).success, false);
+    assert.equal((await call('get_lists')).lists.length, before, 'no default list created');
+    assert.equal((await call('get_tasks', { tag: '' })).success, false);
+  });
+});
