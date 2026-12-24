@@ -16,6 +16,7 @@ import { goalTools } from './tools/goals.js';
 import { subtaskTools } from './tools/subtasks.js';
 import { scheduleTools } from './tools/schedule.js';
 import { analyticsTools } from './tools/analytics.js';
+import { tagTools } from './tools/tags.js';
 import { createScopedLogger, createToolTimer, getLogFilePath } from './logger.js';
 
 const serverLog = createScopedLogger('server');
@@ -32,6 +33,7 @@ const allTools = {
   ...subtaskTools,
   ...scheduleTools,
   ...analyticsTools,
+  ...tagTools,
 };
 
 type ToolName = keyof typeof allTools;

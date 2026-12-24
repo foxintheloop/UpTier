@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { getDb, generateId, nowISO } from '../database.js';
 import { notifyChange } from '../changelog.js';
 import { getOrCreateDefaultList } from './lists.js';
+import { tagNamesSchema, normaliseTagNames, replaceTaskTags, getTaskTags } from './tags.js';
 import type {
   Task,
   TaskWithGoals,
@@ -32,6 +33,7 @@ export const createTaskSchema = z.object({
   estimated_minutes: z.number().optional().describe('Estimated time in minutes'),
   energy_required: z.enum(['low', 'medium', 'high']).optional().describe('Energy level required'),
   context_tags: z.array(z.string()).optional().describe('Context tags'),
+  tags: tagNamesSchema.optional(),
   goal_ids: z.array(z.string()).optional().describe('Goal IDs to link'),
   add_to_my_day: z.boolean().optional().describe('Add to My Day smart list (sets due_date to today if not already set)'),
   mark_important: z.boolean().optional().describe('Mark as important (sets priority_tier to 1 if not already set)'),
@@ -62,6 +64,7 @@ export const getTasksSchema = z.object({
   priority_tier: z.number().min(1).max(3).optional().describe('Filter by priority tier'),
   due_before: z.string().optional().describe('Filter tasks due before this date (YYYY-MM-DD)'),
   energy_required: z.enum(['low', 'medium', 'high']).optional().describe('Filter by energy level'),
+  tag: z.string().optional().describe('Only tasks carrying this tag (name, case-insensitive)'),
 });
 
 export const deleteTaskSchema = z.object({
@@ -95,6 +98,7 @@ export const bulkCreateTasksSchema = z.object({
     estimated_minutes: z.number().optional(),
     energy_required: z.enum(['low', 'medium', 'high']).optional(),
     due_date: z.string().optional(),
+    tags: tagNamesSchema.optional(),
   })).min(1).max(100).describe('Array of tasks to create (max 100)'),
   add_to_my_day: z.boolean().optional().describe('Add all tasks to My Day smart list (sets due_date to today if not already set)'),
   mark_important: z.boolean().optional().describe('Mark all tasks as important (sets priority_tier to 1 if not already set)'),
@@ -172,7 +176,7 @@ export function getTaskById(id: string): Task | null {
   return rowToTask(row as Record<string, unknown>);
 }
 
-export function getTasks(options: GetTasksOptions = {}): TaskWithGoals[] {
+export function getTasks(options: GetTasksOptions & { tag?: string } = {}): TaskWithGoals[] {
   const db = getDb();
 
   const conditions: string[] = [];
@@ -200,6 +204,12 @@ export function getTasks(options: GetTasksOptions = {}): TaskWithGoals[] {
   if (options.energy_required) {
     conditions.push('t.energy_required = ?');
     params.push(options.energy_required);
+  }
+
+  if (options.tag) {
+    conditions.push(`EXISTS (SELECT 1 FROM task_tags ftt JOIN tags ftg ON ftg.id = ftt.tag_id
+      WHERE ftt.task_id = t.id AND lower(ftg.name) = lower(?))`);
+    params.push(options.tag.replace(/\s+/g, ' ').trim());
   }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
@@ -438,10 +448,16 @@ You do NOT need to provide a list_id - tasks will automatically go to the Inbox.
       // Remove the smart list flags before passing to createTask
       delete taskInput.add_to_my_day;
       delete taskInput.mark_important;
+      const tagNames = normaliseTagNames(input.tags); // validate before writing anything
+      delete (taskInput as { tags?: string[] }).tags;
 
-      const task = createTask(taskInput as CreateTaskInput);
+      const task = getDb().transaction(() => {
+        const created = createTask(taskInput as CreateTaskInput);
+        replaceTaskTags(created.id, tagNames);
+        return created;
+      })();
       notifyChange('task', 'create', task.id);
-      return { success: true, task };
+      return { success: true, task: { ...task, tags: getTaskTags(task.id) } };
     },
   },
 
@@ -535,9 +551,12 @@ You do NOT need to provide a list_id - tasks will automatically go to the Inbox.
         listId = defaultList.id;
       }
 
+      // Validate every task's tag names before writing anything
+      const tagNames = input.tasks.map((task) => normaliseTagNames(task.tags));
+
       // Apply smart list transformations to each task
       const transformedTasks = input.tasks.map(task => {
-        const transformed = { ...task };
+        const { tags: _tags, ...transformed } = { ...task };
 
         // If add_to_my_day is true, set due_date to today
         if (input.add_to_my_day && !transformed.due_date) {
@@ -552,9 +571,14 @@ You do NOT need to provide a list_id - tasks will automatically go to the Inbox.
         return transformed;
       });
 
-      const tasks = bulkCreateTasks(listId, transformedTasks);
+      const tasks = getDb().transaction(() => {
+        const created = bulkCreateTasks(listId!, transformedTasks);
+        created.forEach((task, i) => replaceTaskTags(task.id, tagNames[i]));
+        return created;
+      })();
       notifyChange('task', 'bulk');
-      return { success: true, tasks, count: tasks.length };
+      const withTags = tasks.map((task) => ({ ...task, tags: getTaskTags(task.id) }));
+      return { success: true, tasks: withTags, count: withTags.length };
     },
   },
 };
